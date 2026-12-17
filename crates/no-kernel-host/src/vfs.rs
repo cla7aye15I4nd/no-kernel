@@ -382,11 +382,25 @@ impl DiskRoMount {
         if meta.is_dir() {
             return Err(EISDIR);
         }
+        let file_len = meta.len();
+        if offset >= file_len {
+            return Ok(Vec::new());
+        }
+        let to_read = ((file_len - offset) as usize).min(max_len).min(1024 * 1024);
         let mut file = open_nofollow(&p)?;
-        file.seek(SeekFrom::Start(offset)).map_err(|_| EIO)?;
-        let mut buf = vec![0u8; max_len.min(1024 * 1024)];
-        let n = file.read(&mut buf).map_err(|_| EIO)?;
-        buf.truncate(n);
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset)).map_err(|_| EIO)?;
+        }
+        let mut buf = vec![0u8; to_read];
+        let mut total = 0;
+        while total < to_read {
+            let n = file.read(&mut buf[total..]).map_err(|_| EIO)?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        buf.truncate(total);
         Ok(buf)
     }
 

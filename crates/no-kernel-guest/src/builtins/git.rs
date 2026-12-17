@@ -1,7 +1,7 @@
 use crate::builtins::{CmdOutput, ExecState};
 use crate::vfs;
 use flate2::read::ZlibDecoder;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 
 pub fn run(args: &[String], _stdin: &[u8], state: &ExecState) -> CmdOutput {
@@ -9,7 +9,6 @@ pub fn run(args: &[String], _stdin: &[u8], state: &ExecState) -> CmdOutput {
         return CmdOutput::err(1, "usage: git <rev-parse|branch|log|show|ls-files|status|diff>");
     }
 
-    // Handle optional -C <dir>
     let mut workdir = state.cwd.clone();
     let mut idx = 0;
     while idx + 1 < args.len() && args[idx] == "-C" {
@@ -27,18 +26,341 @@ pub fn run(args: &[String], _stdin: &[u8], state: &ExecState) -> CmdOutput {
         return CmdOutput::err(128, "fatal: not a git repository");
     };
 
+    let mut store = GitStore::new(git_dir);
+
     match sub {
-        "rev-parse" => cmd_rev_parse(&repo_root, &git_dir, sub_args),
-        "branch" => cmd_branch(&git_dir),
-        "log" => cmd_log(&git_dir, sub_args),
-        "show" => cmd_show(&git_dir, sub_args),
-        "ls-files" => cmd_ls_files(&git_dir),
-        "status" => cmd_status(&repo_root, &git_dir),
-        "diff" => cmd_diff(&repo_root, &git_dir, sub_args),
+        "rev-parse" => cmd_rev_parse(&repo_root, &mut store, sub_args),
+        "branch" => cmd_branch(&store),
+        "log" => cmd_log(&mut store, sub_args),
+        "show" => cmd_show(&mut store, sub_args),
+        "ls-files" => cmd_ls_files(&mut store),
+        "status" => cmd_status(&repo_root, &mut store),
+        "diff" => cmd_diff(&repo_root, &mut store, sub_args),
         other => CmdOutput::err(
             1,
             format!("git: read-only sandbox — subcommand '{other}' is disabled"),
         ),
+    }
+}
+
+struct PackFile {
+    idx: Vec<u8>,
+    pack: Vec<u8>,
+    /// Cache decompressed entries by pack byte offset (accelerates OFS_DELTA chains)
+    offset_cache: HashMap<usize, GitObject>,
+}
+
+struct GitStore {
+    git_dir: String,
+    packs_loaded: bool,
+    packs: Vec<PackFile>,
+}
+
+impl GitStore {
+    fn new(git_dir: String) -> Self {
+        Self {
+            git_dir,
+            packs_loaded: false,
+            packs: Vec::new(),
+        }
+    }
+
+    fn ensure_packs_loaded(&mut self) {
+        if self.packs_loaded {
+            return;
+        }
+        self.packs_loaded = true;
+        let pack_dir = format!("{}/objects/pack", self.git_dir);
+        let Ok(entries) = vfs::list_dir(&pack_dir) else {
+            return;
+        };
+        for e in entries {
+            if !e.name.ends_with(".idx") {
+                continue;
+            }
+            let idx_path = format!("{pack_dir}/{}", e.name);
+            let pack_name = e.name.trim_end_matches(".idx");
+            let pack_path = format!("{pack_dir}/{pack_name}.pack");
+            if let (Ok(idx), Ok(pack)) = (vfs::read_file(&idx_path), vfs::read_file(&pack_path)) {
+                self.packs.push(PackFile {
+                    idx,
+                    pack,
+                    offset_cache: HashMap::new(),
+                });
+            }
+        }
+    }
+
+    fn read_head(&self) -> Result<(Option<String>, String), String> {
+        let head = vfs::read_file_string(&format!("{}/HEAD", self.git_dir))?;
+        let head = head.trim();
+        if let Some(ref_path) = head.strip_prefix("ref: ") {
+            let oid = self.resolve_ref(ref_path)?;
+            let branch = ref_path.strip_prefix("refs/heads/").map(|s| s.to_string());
+            Ok((branch, oid))
+        } else {
+            Ok((None, head.to_string()))
+        }
+    }
+
+    fn resolve_ref(&self, ref_name: &str) -> Result<String, String> {
+        if let Ok(s) = vfs::read_file_string(&format!("{}/{ref_name}", self.git_dir)) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+        if let Ok(packed) = vfs::read_file_string(&format!("{}/packed-refs", self.git_dir)) {
+            for line in packed.lines() {
+                let line = line.trim();
+                if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
+                    continue;
+                }
+                if let Some((oid, name)) = line.split_once(' ') {
+                    if name.trim() == ref_name {
+                        return Ok(oid.trim().to_string());
+                    }
+                }
+            }
+        }
+        Err(format!("cannot resolve ref {ref_name}"))
+    }
+
+    fn resolve_rev(&mut self, rev: &str) -> Result<String, String> {
+        if rev == "HEAD" {
+            return Ok(self.read_head()?.1);
+        }
+        if let Some(rest) = rev.strip_prefix("HEAD~") {
+            let n: usize = rest.parse().unwrap_or(1);
+            let mut oid = self.read_head()?.1;
+            for _ in 0..n {
+                let commit = self.parse_commit(&oid)?;
+                oid = commit
+                    .parents
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| format!("invalid revision {rev}"))?;
+            }
+            return Ok(oid);
+        }
+        if let Ok(oid) = self.resolve_ref(&format!("refs/heads/{rev}")) {
+            return Ok(oid);
+        }
+        if let Ok(oid) = self.resolve_ref(&format!("refs/tags/{rev}")) {
+            return Ok(oid);
+        }
+        if rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(rev.to_lowercase());
+        }
+        if rev.len() >= 4 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
+            let dir = format!("{}/objects/{}", self.git_dir, &rev[..2]);
+            let prefix = &rev[2..];
+            if let Ok(entries) = vfs::list_dir(&dir) {
+                for e in entries {
+                    if e.name.starts_with(prefix) {
+                        return Ok(format!("{}{}", &rev[..2], e.name));
+                    }
+                }
+            }
+        }
+        Err(format!("unknown revision '{rev}'"))
+    }
+
+    fn read_object(&mut self, oid: &str) -> Result<GitObject, String> {
+        if oid.len() < 4 {
+            return Err(format!("invalid oid: {oid}"));
+        }
+        let loose_path = format!("{}/objects/{}/{}", self.git_dir, &oid[..2], &oid[2..]);
+        if let Ok(compressed) = vfs::read_file(&loose_path) {
+            let mut decoder = ZlibDecoder::new(&compressed[..]);
+            let mut raw = Vec::new();
+            decoder
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("zlib error: {e}"))?;
+            let nul = raw
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| "corrupt git object".to_string())?;
+            let header = String::from_utf8_lossy(&raw[..nul]);
+            let kind = header.split(' ').next().unwrap_or("blob").to_string();
+            return Ok(GitObject {
+                kind,
+                data: raw[nul + 1..].to_vec(),
+            });
+        }
+
+        self.read_object_from_packs(oid)
+    }
+
+    fn read_object_from_packs(&mut self, oid: &str) -> Result<GitObject, String> {
+        let target = hex_to_bytes20(oid).ok_or_else(|| format!("invalid oid {oid}"))?;
+        self.ensure_packs_loaded();
+
+        let mut found: Option<(usize, usize)> = None;
+        for (pi, pf) in self.packs.iter().enumerate() {
+            if let Some(offset) = find_in_idx_v2(&pf.idx, &target) {
+                found = Some((pi, offset as usize));
+                break;
+            }
+        }
+        if let Some((pi, offset)) = found {
+            return self.read_pack_entry(pi, offset);
+        }
+        Err(format!("git object {oid} not found"))
+    }
+
+    fn read_pack_entry(&mut self, pack_idx: usize, offset: usize) -> Result<GitObject, String> {
+        if let Some(cached) = self.packs[pack_idx].offset_cache.get(&offset) {
+            return Ok(cached.clone());
+        }
+
+        let pack_len = self.packs[pack_idx].pack.len();
+        if offset >= pack_len {
+            return Err("pack offset out of bounds".into());
+        }
+
+        // Parse header without holding borrow across recursive calls
+        let (obj_type, data_pos, neg_off_or_ref) = {
+            let pack = &self.packs[pack_idx].pack;
+            let mut pos = offset;
+            let b = pack[pos];
+            pos += 1;
+            let obj_type = (b >> 4) & 0x07;
+            let mut cont = (b & 0x80) != 0;
+            while cont && pos < pack.len() {
+                let nb = pack[pos];
+                pos += 1;
+                cont = (nb & 0x80) != 0;
+            }
+            match obj_type {
+                6 => {
+                    let mut nb = pack[pos];
+                    pos += 1;
+                    let mut neg_off: usize = (nb & 0x7f) as usize;
+                    while (nb & 0x80) != 0 && pos < pack.len() {
+                        nb = pack[pos];
+                        pos += 1;
+                        neg_off = ((neg_off + 1) << 7) | ((nb & 0x7f) as usize);
+                    }
+                    (obj_type, pos, Some((neg_off, None)))
+                }
+                7 => {
+                    if pos + 20 > pack.len() {
+                        return Err("truncated ref delta".into());
+                    }
+                    let base_oid = bytes20_to_hex(&pack[pos..pos + 20]);
+                    pos += 20;
+                    (obj_type, pos, Some((0, Some(base_oid))))
+                }
+                _ => (obj_type, pos, None),
+            }
+        };
+
+        let obj = match obj_type {
+            1 | 2 | 3 | 4 => {
+                let kind = match obj_type {
+                    1 => "commit",
+                    2 => "tree",
+                    3 => "blob",
+                    _ => "tag",
+                }
+                .to_string();
+                let mut dec = ZlibDecoder::new(&self.packs[pack_idx].pack[data_pos..]);
+                let mut data = Vec::new();
+                dec.read_to_end(&mut data)
+                    .map_err(|e| format!("pack zlib error: {e}"))?;
+                GitObject { kind, data }
+            }
+            6 => {
+                let (neg_off, _) = neg_off_or_ref.unwrap();
+                let delta = {
+                    let mut dec = ZlibDecoder::new(&self.packs[pack_idx].pack[data_pos..]);
+                    let mut d = Vec::new();
+                    dec.read_to_end(&mut d)
+                        .map_err(|e| format!("pack delta zlib error: {e}"))?;
+                    d
+                };
+                let base = self.read_pack_entry(pack_idx, offset.saturating_sub(neg_off))?;
+                let applied = apply_delta(&base.data, &delta)?;
+                GitObject {
+                    kind: base.kind,
+                    data: applied,
+                }
+            }
+            7 => {
+                let (_, base_oid) = neg_off_or_ref.unwrap();
+                let delta = {
+                    let mut dec = ZlibDecoder::new(&self.packs[pack_idx].pack[data_pos..]);
+                    let mut d = Vec::new();
+                    dec.read_to_end(&mut d)
+                        .map_err(|e| format!("pack ref delta zlib error: {e}"))?;
+                    d
+                };
+                let base = self.read_object(&base_oid.unwrap())?;
+                let applied = apply_delta(&base.data, &delta)?;
+                GitObject {
+                    kind: base.kind,
+                    data: applied,
+                }
+            }
+            _ => return Err(format!("unsupported pack object type {obj_type}")),
+        };
+
+        // Cache commits, trees, and small blobs (avoid blowing memory on huge blobs)
+        if obj.kind != "blob" || obj.data.len() <= 64 * 1024 {
+            self.packs[pack_idx].offset_cache.insert(offset, obj.clone());
+        }
+        Ok(obj)
+    }
+
+    fn parse_commit(&mut self, oid: &str) -> Result<Commit, String> {
+        let obj = self.read_object(oid)?;
+        if obj.kind != "commit" {
+            return Err(format!("{oid} is a {}, not a commit", obj.kind));
+        }
+        let text = String::from_utf8_lossy(&obj.data);
+        let (headers, msg) = text.split_once("\n\n").unwrap_or((&text, ""));
+        let mut tree = String::new();
+        let mut parents = Vec::new();
+        let mut author = String::new();
+        for line in headers.lines() {
+            if let Some(t) = line.strip_prefix("tree ") {
+                tree = t.trim().to_string();
+            } else if let Some(p) = line.strip_prefix("parent ") {
+                parents.push(p.trim().to_string());
+            } else if let Some(a) = line.strip_prefix("author ") {
+                author = a.trim().to_string();
+            }
+        }
+        Ok(Commit {
+            oid: oid.to_string(),
+            tree,
+            parents,
+            author,
+            message: msg.to_string(),
+        })
+    }
+
+    fn collect_tree_files(
+        &mut self,
+        tree_oid: &str,
+        prefix: &str,
+        out: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let obj = self.read_object(tree_oid)?;
+        for (mode, name, oid) in parse_tree(&obj.data) {
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if mode == "40000" || mode == "040000" {
+                self.collect_tree_files(&oid, &path, out)?;
+            } else {
+                out.insert(path, oid);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -66,115 +388,10 @@ fn find_git_dir(start: &str) -> Option<(String, String)> {
     }
 }
 
-fn read_head(git_dir: &str) -> Result<(Option<String>, String), String> {
-    let head = vfs::read_file_string(&format!("{git_dir}/HEAD"))?;
-    let head = head.trim();
-    if let Some(ref_path) = head.strip_prefix("ref: ") {
-        let oid = resolve_ref(git_dir, ref_path)?;
-        let branch = ref_path
-            .strip_prefix("refs/heads/")
-            .map(|s| s.to_string());
-        Ok((branch, oid))
-    } else {
-        Ok((None, head.to_string()))
-    }
-}
-
-fn resolve_ref(git_dir: &str, ref_name: &str) -> Result<String, String> {
-    if let Ok(s) = vfs::read_file_string(&format!("{git_dir}/{ref_name}")) {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    if let Ok(packed) = vfs::read_file_string(&format!("{git_dir}/packed-refs")) {
-        for line in packed.lines() {
-            let line = line.trim();
-            if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
-                continue;
-            }
-            if let Some((oid, name)) = line.split_once(' ') {
-                if name.trim() == ref_name {
-                    return Ok(oid.trim().to_string());
-                }
-            }
-        }
-    }
-    Err(format!("cannot resolve ref {ref_name}"))
-}
-
-fn resolve_rev(git_dir: &str, rev: &str) -> Result<String, String> {
-    if rev == "HEAD" {
-        return Ok(read_head(git_dir)?.1);
-    }
-    if let Some(rest) = rev.strip_prefix("HEAD~") {
-        let n: usize = rest.parse().unwrap_or(1);
-        let mut oid = read_head(git_dir)?.1;
-        for _ in 0..n {
-            let commit = parse_commit(git_dir, &oid)?;
-            oid = commit
-                .parents
-                .first()
-                .cloned()
-                .ok_or_else(|| format!("invalid revision {rev}"))?;
-        }
-        return Ok(oid);
-    }
-    if let Ok(oid) = resolve_ref(git_dir, &format!("refs/heads/{rev}")) {
-        return Ok(oid);
-    }
-    if let Ok(oid) = resolve_ref(git_dir, &format!("refs/tags/{rev}")) {
-        return Ok(oid);
-    }
-    if rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(rev.to_lowercase());
-    }
-    // Prefix match in loose objects
-    if rev.len() >= 4 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
-        let dir = format!("{git_dir}/objects/{}", &rev[..2]);
-        let prefix = &rev[2..];
-        if let Ok(entries) = vfs::list_dir(&dir) {
-            for e in entries {
-                if e.name.starts_with(prefix) {
-                    return Ok(format!("{}{}", &rev[..2], e.name));
-                }
-            }
-        }
-    }
-    Err(format!("unknown revision '{rev}'"))
-}
-
 #[derive(Debug, Clone)]
 struct GitObject {
-    kind: String, // "commit" | "tree" | "blob" | "tag"
+    kind: String,
     data: Vec<u8>,
-}
-
-fn read_object(git_dir: &str, oid: &str) -> Result<GitObject, String> {
-    if oid.len() < 4 {
-        return Err(format!("invalid oid: {oid}"));
-    }
-    let loose_path = format!("{git_dir}/objects/{}/{}", &oid[..2], &oid[2..]);
-    if let Ok(compressed) = vfs::read_file(&loose_path) {
-        let mut decoder = ZlibDecoder::new(&compressed[..]);
-        let mut raw = Vec::new();
-        decoder
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("zlib error: {e}"))?;
-        let nul = raw
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| "corrupt git object".to_string())?;
-        let header = String::from_utf8_lossy(&raw[..nul]);
-        let kind = header.split(' ').next().unwrap_or("blob").to_string();
-        return Ok(GitObject {
-            kind,
-            data: raw[nul + 1..].to_vec(),
-        });
-    }
-
-    // Fallback: search packfiles (.idx + .pack)
-    read_object_from_packs(git_dir, oid)
 }
 
 fn hex_to_bytes20(hex: &str) -> Option<[u8; 20]> {
@@ -189,33 +406,13 @@ fn hex_to_bytes20(hex: &str) -> Option<[u8; 20]> {
 }
 
 fn bytes20_to_hex(b: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(40);
     for &byte in b.iter().take(20) {
-        s.push_str(&format!("{byte:02x}"));
+        s.push(HEX[(byte >> 4) as usize] as char);
+        s.push(HEX[(byte & 0x0f) as usize] as char);
     }
     s
-}
-
-fn read_object_from_packs(git_dir: &str, oid: &str) -> Result<GitObject, String> {
-    let target = hex_to_bytes20(oid).ok_or_else(|| format!("invalid oid {oid}"))?;
-    let pack_dir = format!("{git_dir}/objects/pack");
-    let entries = vfs::list_dir(&pack_dir).map_err(|_| format!("object {oid} not found"))?;
-    for e in entries {
-        if !e.name.ends_with(".idx") {
-            continue;
-        }
-        let idx_path = format!("{pack_dir}/{}", e.name);
-        let Ok(idx_bytes) = vfs::read_file(&idx_path) else {
-            continue;
-        };
-        if let Some(offset) = find_in_idx_v2(&idx_bytes, &target) {
-            let pack_name = e.name.trim_end_matches(".idx");
-            let pack_path = format!("{pack_dir}/{pack_name}.pack");
-            let pack_bytes = vfs::read_file(&pack_path)?;
-            return read_pack_entry(git_dir, &pack_bytes, offset as usize);
-        }
-    }
-    Err(format!("git object {oid} not found"))
 }
 
 fn find_in_idx_v2(idx: &[u8], target: &[u8; 20]) -> Option<u64> {
@@ -237,7 +434,6 @@ fn find_in_idx_v2(idx: &[u8], target: &[u8; 20]) -> Option<u64> {
     let offsets_off = crc_off + total * 4;
     let large_off = offsets_off + total * 4;
 
-    // Binary search in [lo, hi)
     let mut left = lo;
     let mut right = hi;
     while left < right {
@@ -262,83 +458,6 @@ fn find_in_idx_v2(idx: &[u8], target: &[u8; 20]) -> Option<u64> {
         }
     }
     None
-}
-
-fn read_pack_entry(git_dir: &str, pack: &[u8], offset: usize) -> Result<GitObject, String> {
-    if offset >= pack.len() {
-        return Err("pack offset out of bounds".into());
-    }
-    let mut pos = offset;
-    let b = pack[pos];
-    pos += 1;
-    let obj_type = (b >> 4) & 0x07;
-    let mut _size: usize = (b & 0x0f) as usize;
-    let mut shift = 4;
-    let mut cont = (b & 0x80) != 0;
-    while cont && pos < pack.len() {
-        let nb = pack[pos];
-        pos += 1;
-        _size |= ((nb & 0x7f) as usize) << shift;
-        shift += 7;
-        cont = (nb & 0x80) != 0;
-    }
-
-    match obj_type {
-        1 | 2 | 3 | 4 => {
-            let kind = match obj_type {
-                1 => "commit",
-                2 => "tree",
-                3 => "blob",
-                _ => "tag",
-            }
-            .to_string();
-            let mut dec = ZlibDecoder::new(&pack[pos..]);
-            let mut data = Vec::new();
-            dec.read_to_end(&mut data)
-                .map_err(|e| format!("pack zlib error: {e}"))?;
-            Ok(GitObject { kind, data })
-        }
-        6 => {
-            // OBJ_OFS_DELTA
-            let mut nb = pack[pos];
-            pos += 1;
-            let mut neg_off: usize = (nb & 0x7f) as usize;
-            while (nb & 0x80) != 0 && pos < pack.len() {
-                nb = pack[pos];
-                pos += 1;
-                neg_off = ((neg_off + 1) << 7) | ((nb & 0x7f) as usize);
-            }
-            let mut dec = ZlibDecoder::new(&pack[pos..]);
-            let mut delta = Vec::new();
-            dec.read_to_end(&mut delta)
-                .map_err(|e| format!("pack delta zlib error: {e}"))?;
-            let base = read_pack_entry(git_dir, pack, offset.saturating_sub(neg_off))?;
-            let applied = apply_delta(&base.data, &delta)?;
-            Ok(GitObject {
-                kind: base.kind,
-                data: applied,
-            })
-        }
-        7 => {
-            // OBJ_REF_DELTA
-            if pos + 20 > pack.len() {
-                return Err("truncated ref delta".into());
-            }
-            let base_oid = bytes20_to_hex(&pack[pos..pos + 20]);
-            pos += 20;
-            let mut dec = ZlibDecoder::new(&pack[pos..]);
-            let mut delta = Vec::new();
-            dec.read_to_end(&mut delta)
-                .map_err(|e| format!("pack ref delta zlib error: {e}"))?;
-            let base = read_object(git_dir, &base_oid)?;
-            let applied = apply_delta(&base.data, &delta)?;
-            Ok(GitObject {
-                kind: base.kind,
-                data: applied,
-            })
-        }
-        _ => Err(format!("unsupported pack object type {obj_type}")),
-    }
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> usize {
@@ -404,36 +523,7 @@ struct Commit {
     message: String,
 }
 
-fn parse_commit(git_dir: &str, oid: &str) -> Result<Commit, String> {
-    let obj = read_object(git_dir, oid)?;
-    if obj.kind != "commit" {
-        return Err(format!("{oid} is a {}, not a commit", obj.kind));
-    }
-    let text = String::from_utf8_lossy(&obj.data);
-    let (headers, msg) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let mut tree = String::new();
-    let mut parents = Vec::new();
-    let mut author = String::new();
-    for line in headers.lines() {
-        if let Some(t) = line.strip_prefix("tree ") {
-            tree = t.trim().to_string();
-        } else if let Some(p) = line.strip_prefix("parent ") {
-            parents.push(p.trim().to_string());
-        } else if let Some(a) = line.strip_prefix("author ") {
-            author = a.trim().to_string();
-        }
-    }
-    Ok(Commit {
-        oid: oid.to_string(),
-        tree,
-        parents,
-        author,
-        message: msg.to_string(),
-    })
-}
-
 fn parse_tree(data: &[u8]) -> Vec<(String, String, String)> {
-    // Returns Vec<(mode, name, oid_hex)>
     let mut entries = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
@@ -457,57 +547,35 @@ fn parse_tree(data: &[u8]) -> Vec<(String, String, String)> {
     entries
 }
 
-fn collect_tree_files(
-    git_dir: &str,
-    tree_oid: &str,
-    prefix: &str,
-    out: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
-    let obj = read_object(git_dir, tree_oid)?;
-    for (mode, name, oid) in parse_tree(&obj.data) {
-        let path = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if mode == "40000" || mode == "040000" {
-            collect_tree_files(git_dir, &oid, &path, out)?;
-        } else {
-            out.insert(path, oid);
-        }
-    }
-    Ok(())
-}
-
-fn cmd_rev_parse(repo_root: &str, git_dir: &str, args: &[String]) -> CmdOutput {
+fn cmd_rev_parse(repo_root: &str, store: &mut GitStore, args: &[String]) -> CmdOutput {
     if args.iter().any(|a| a == "--show-toplevel") {
         return CmdOutput::ok_str(format!("{repo_root}\n"));
     }
     if args.iter().any(|a| a == "--abbrev-ref") {
-        return match read_head(git_dir) {
+        return match store.read_head() {
             Ok((Some(b), _)) => CmdOutput::ok_str(format!("{b}\n")),
             Ok((None, oid)) => CmdOutput::ok_str(format!("{oid}\n")),
             Err(e) => CmdOutput::err(128, format!("fatal: {e}")),
         };
     }
     let rev = args.first().map(|s| s.as_str()).unwrap_or("HEAD");
-    match resolve_rev(git_dir, rev) {
+    match store.resolve_rev(rev) {
         Ok(oid) => CmdOutput::ok_str(format!("{oid}\n")),
         Err(e) => CmdOutput::err(128, format!("fatal: {e}")),
     }
 }
 
-fn cmd_branch(git_dir: &str) -> CmdOutput {
-    let current = read_head(git_dir).ok().and_then(|(b, _)| b);
+fn cmd_branch(store: &GitStore) -> CmdOutput {
+    let current = store.read_head().ok().and_then(|(b, _)| b);
     let mut branches = BTreeSet::new();
-    if let Ok(entries) = vfs::list_dir(&format!("{git_dir}/refs/heads")) {
+    if let Ok(entries) = vfs::list_dir(&format!("{}/refs/heads", store.git_dir)) {
         for e in entries {
             if e.kind == "file" {
                 branches.insert(e.name);
             }
         }
     }
-    if let Ok(packed) = vfs::read_file_string(&format!("{git_dir}/packed-refs")) {
+    if let Ok(packed) = vfs::read_file_string(&format!("{}/packed-refs", store.git_dir)) {
         for line in packed.lines() {
             if let Some((_, name)) = line.trim().split_once(' ') {
                 if let Some(b) = name.trim().strip_prefix("refs/heads/") {
@@ -527,7 +595,7 @@ fn cmd_branch(git_dir: &str) -> CmdOutput {
     CmdOutput::ok_str(out)
 }
 
-fn cmd_log(git_dir: &str, args: &[String]) -> CmdOutput {
+fn cmd_log(store: &mut GitStore, args: &[String]) -> CmdOutput {
     let mut limit = 10usize;
     let mut oneline = false;
     let mut rev = "HEAD".to_string();
@@ -558,13 +626,13 @@ fn cmd_log(git_dir: &str, args: &[String]) -> CmdOutput {
         }
     }
 
-    let mut cur = match resolve_rev(git_dir, &rev) {
+    let mut cur = match store.resolve_rev(&rev) {
         Ok(oid) => oid,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
     let mut out = String::new();
     for _ in 0..limit {
-        let Ok(c) = parse_commit(git_dir, &cur) else {
+        let Ok(c) = store.parse_commit(&cur) else {
             break;
         };
         if oneline {
@@ -585,36 +653,36 @@ fn cmd_log(git_dir: &str, args: &[String]) -> CmdOutput {
     CmdOutput::ok_str(out)
 }
 
-fn cmd_show(git_dir: &str, args: &[String]) -> CmdOutput {
+fn cmd_show(store: &mut GitStore, args: &[String]) -> CmdOutput {
     let spec = args.first().map(|s| s.as_str()).unwrap_or("HEAD");
     if let Some((rev, path)) = spec.split_once(':') {
-        let oid = match resolve_rev(git_dir, if rev.is_empty() { "HEAD" } else { rev }) {
+        let oid = match store.resolve_rev(if rev.is_empty() { "HEAD" } else { rev }) {
             Ok(o) => o,
             Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
         };
-        let commit = match parse_commit(git_dir, &oid) {
+        let commit = match store.parse_commit(&oid) {
             Ok(c) => c,
             Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
         };
         let mut files = BTreeMap::new();
-        if let Err(e) = collect_tree_files(git_dir, &commit.tree, "", &mut files) {
+        if let Err(e) = store.collect_tree_files(&commit.tree, "", &mut files) {
             return CmdOutput::err(128, format!("fatal: {e}"));
         }
         let clean = path.trim_start_matches('/');
         let Some(blob_oid) = files.get(clean) else {
             return CmdOutput::err(128, format!("fatal: path '{path}' does not exist in '{rev}'"));
         };
-        return match read_object(git_dir, blob_oid) {
+        return match store.read_object(blob_oid) {
             Ok(obj) => CmdOutput::ok(obj.data),
             Err(e) => CmdOutput::err(128, format!("fatal: {e}")),
         };
     }
 
-    let oid = match resolve_rev(git_dir, spec) {
+    let oid = match store.resolve_rev(spec) {
         Ok(o) => o,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
-    match parse_commit(git_dir, &oid) {
+    match store.parse_commit(&oid) {
         Ok(c) => {
             let mut out = format!("commit {}\nAuthor: {}\n\n", c.oid, c.author);
             for line in c.message.lines() {
@@ -626,17 +694,17 @@ fn cmd_show(git_dir: &str, args: &[String]) -> CmdOutput {
     }
 }
 
-fn cmd_ls_files(git_dir: &str) -> CmdOutput {
-    let (_, head_oid) = match read_head(git_dir) {
+fn cmd_ls_files(store: &mut GitStore) -> CmdOutput {
+    let (_, head_oid) = match store.read_head() {
         Ok(h) => h,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
-    let commit = match parse_commit(git_dir, &head_oid) {
+    let commit = match store.parse_commit(&head_oid) {
         Ok(c) => c,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
     let mut files = BTreeMap::new();
-    if let Err(e) = collect_tree_files(git_dir, &commit.tree, "", &mut files) {
+    if let Err(e) = store.collect_tree_files(&commit.tree, "", &mut files) {
         return CmdOutput::err(128, format!("fatal: {e}"));
     }
     let mut out = String::new();
@@ -647,7 +715,7 @@ fn cmd_ls_files(git_dir: &str) -> CmdOutput {
     CmdOutput::ok_str(out)
 }
 
-fn collect_worktree_files(root: &str, prefix: &str, out: &mut BTreeSet<String>) {
+fn collect_worktree_files(root: &str, prefix: &str, out: &mut BTreeMap<String, u64>) {
     let dir = if prefix.is_empty() {
         root.to_string()
     } else if root == "/" {
@@ -670,43 +738,103 @@ fn collect_worktree_files(root: &str, prefix: &str, out: &mut BTreeSet<String>) 
         if e.kind == "dir" {
             collect_worktree_files(root, &rel, out);
         } else {
-            out.insert(rel);
+            out.insert(rel, e.size);
         }
     }
 }
 
-fn cmd_status(repo_root: &str, git_dir: &str) -> CmdOutput {
-    let (branch, head_oid) = match read_head(git_dir) {
+/// Fast-path: parse `.git/index` (v2/v3) to get cached (path -> (oid_hex, file_size)).
+/// Allows `git status` to avoid decompressing unchanged blobs when file size & OID match HEAD.
+fn parse_git_index(git_dir: &str) -> HashMap<String, (String, u32)> {
+    let mut map = HashMap::new();
+    let Ok(data) = vfs::read_file(&format!("{git_dir}/index")) else {
+        return map;
+    };
+    if data.len() < 12 || &data[0..4] != b"DIRC" {
+        return map;
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if version != 2 && version != 3 {
+        return map;
+    }
+    let count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..count {
+        let entry_start = pos;
+        if pos + 62 > data.len() {
+            break;
+        }
+        let file_size = u32::from_be_bytes([data[pos + 36], data[pos + 37], data[pos + 38], data[pos + 39]]);
+        let oid = bytes20_to_hex(&data[pos + 40..pos + 60]);
+        let flags = u16::from_be_bytes([data[pos + 60], data[pos + 61]]);
+        pos += 62;
+        if version == 3 && (flags & 0x4000) != 0 {
+            pos += 2;
+        }
+        let Some(nul) = data[pos..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let path = String::from_utf8_lossy(&data[pos..pos + nul]).into_owned();
+        pos += nul + 1;
+        // Entries are padded to 8-byte boundary relative to entry_start
+        let entry_len = pos - entry_start;
+        let pad = (8 - (entry_len % 8)) % 8;
+        pos += pad;
+        map.insert(path, (oid, file_size));
+    }
+    map
+}
+
+fn cmd_status(repo_root: &str, store: &mut GitStore) -> CmdOutput {
+    let (branch, head_oid) = match store.read_head() {
         Ok(h) => h,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
-    let commit = match parse_commit(git_dir, &head_oid) {
+    let commit = match store.parse_commit(&head_oid) {
         Ok(c) => c,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
     let mut head_files = BTreeMap::new();
-    let _ = collect_tree_files(git_dir, &commit.tree, "", &mut head_files);
+    let _ = store.collect_tree_files(&commit.tree, "", &mut head_files);
 
-    let mut work_files = BTreeSet::new();
+    let mut work_files = BTreeMap::new();
     collect_worktree_files(repo_root, "", &mut work_files);
+
+    // Check if mount is read-only; if read-only and `.git/index` matches HEAD + size, skip decompressing blobs
+    let repo_ro = vfs::stat(repo_root).map(|s| s.readonly).unwrap_or(false);
+    let index_cache = if repo_ro {
+        parse_git_index(&store.git_dir)
+    } else {
+        HashMap::new()
+    };
 
     let mut modified = Vec::new();
     let mut deleted = Vec::new();
     let mut untracked = Vec::new();
+    let mut file_buf = Vec::with_capacity(64 * 1024);
 
     for (rel, oid) in &head_files {
-        if !work_files.contains(rel) {
+        let Some(&work_size) = work_files.get(rel) else {
             deleted.push(rel.clone());
-        } else {
-            let full = vfs::normalize_path(repo_root, rel);
-            if let (Ok(cur), Ok(orig)) = (vfs::read_file(&full), read_object(git_dir, oid)) {
-                if cur != orig.data {
+            continue;
+        };
+        if repo_ro {
+            if let Some((idx_oid, idx_size)) = index_cache.get(rel) {
+                if idx_oid == oid && (*idx_size as u64) == work_size {
+                    continue;
+                }
+            }
+        }
+        let full = vfs::normalize_path(repo_root, rel);
+        if vfs::read_file_into(&full, &mut file_buf).is_ok() {
+            if let Ok(orig) = store.read_object(oid) {
+                if file_buf != orig.data {
                     modified.push(rel.clone());
                 }
             }
         }
     }
-    for rel in &work_files {
+    for rel in work_files.keys() {
         if !head_files.contains_key(rel) {
             untracked.push(rel.clone());
         }
@@ -733,33 +861,34 @@ fn cmd_status(repo_root: &str, git_dir: &str) -> CmdOutput {
     CmdOutput::ok_str(out)
 }
 
-fn cmd_diff(repo_root: &str, git_dir: &str, _args: &[String]) -> CmdOutput {
-    let (_, head_oid) = match read_head(git_dir) {
+fn cmd_diff(repo_root: &str, store: &mut GitStore, _args: &[String]) -> CmdOutput {
+    let (_, head_oid) = match store.read_head() {
         Ok(h) => h,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
-    let commit = match parse_commit(git_dir, &head_oid) {
+    let commit = match store.parse_commit(&head_oid) {
         Ok(c) => c,
         Err(e) => return CmdOutput::err(128, format!("fatal: {e}")),
     };
     let mut head_files = BTreeMap::new();
-    let _ = collect_tree_files(git_dir, &commit.tree, "", &mut head_files);
+    let _ = store.collect_tree_files(&commit.tree, "", &mut head_files);
 
     let mut out = String::new();
+    let mut file_buf = Vec::with_capacity(64 * 1024);
     for (rel, oid) in &head_files {
         let full = vfs::normalize_path(repo_root, rel);
-        let Ok(orig) = read_object(git_dir, oid) else {
+        if vfs::read_file_into(&full, &mut file_buf).is_err() {
+            continue;
+        }
+        let Ok(orig) = store.read_object(oid) else {
             continue;
         };
-        let Ok(cur) = vfs::read_file(&full) else {
-            continue;
-        };
-        if cur == orig.data {
+        if file_buf == orig.data {
             continue;
         }
         out.push_str(&format!("diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n"));
         let old_s = String::from_utf8_lossy(&orig.data);
-        let new_s = String::from_utf8_lossy(&cur);
+        let new_s = String::from_utf8_lossy(&file_buf);
         let old_lines: Vec<&str> = old_s.lines().collect();
         let new_lines: Vec<&str> = new_s.lines().collect();
         let max_len = old_lines.len().max(new_lines.len());

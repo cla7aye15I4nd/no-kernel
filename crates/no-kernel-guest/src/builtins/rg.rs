@@ -1,6 +1,6 @@
 use crate::builtins::{CmdOutput, ExecState};
 use crate::vfs;
-use regex::RegexBuilder;
+use regex::bytes::RegexBuilder;
 
 pub fn run(args: &[String], stdin: &[u8], state: &ExecState) -> CmdOutput {
     let mut ignore_case = false;
@@ -73,9 +73,6 @@ pub fn run(args: &[String], stdin: &[u8], state: &ExecState) -> CmdOutput {
     }
 
     if !list_files_only && pattern.is_none() {
-        if !stdin.is_empty() {
-            return CmdOutput::err(2, "rg: missing pattern");
-        }
         return CmdOutput::err(2, "rg: missing pattern");
     }
 
@@ -85,7 +82,11 @@ pub fn run(args: &[String], stdin: &[u8], state: &ExecState) -> CmdOutput {
         } else {
             pat.clone()
         };
-        match RegexBuilder::new(&pat_str).case_insensitive(ignore_case).build() {
+        match RegexBuilder::new(&pat_str)
+            .case_insensitive(ignore_case)
+            .multi_line(true)
+            .build()
+        {
             Ok(r) => Some(r),
             Err(e) => return CmdOutput::err(2, format!("rg: invalid regex: {e}")),
         }
@@ -95,16 +96,9 @@ pub fn run(args: &[String], stdin: &[u8], state: &ExecState) -> CmdOutput {
 
     if paths.is_empty() {
         if !list_files_only && !stdin.is_empty() {
-            let text = String::from_utf8_lossy(stdin);
             let re = re.as_ref().unwrap();
             let mut out = String::new();
-            let mut matched = false;
-            for (idx, line) in text.lines().enumerate() {
-                if re.is_match(line) {
-                    matched = true;
-                    out.push_str(&format!("{}:{line}\n", idx + 1));
-                }
-            }
+            let matched = search_buffer(re, stdin, None, false, count_only, &mut out);
             return CmdOutput {
                 stdout: out.into_bytes(),
                 stderr: Vec::new(),
@@ -117,7 +111,16 @@ pub fn run(args: &[String], stdin: &[u8], state: &ExecState) -> CmdOutput {
     let mut all_files: Vec<(String, String)> = Vec::new();
     for p in &paths {
         let abs = vfs::normalize_path(&state.cwd, p);
-        collect_files(&abs, p, hidden, &globs, &mut all_files);
+        if let Ok(st) = vfs::stat(&abs) {
+            if st.kind == "file" {
+                let base = abs.rsplit('/').next().unwrap_or("");
+                if match_globs(base, &globs) {
+                    all_files.push((abs, p.clone()));
+                }
+            } else {
+                collect_dir(&abs, p, hidden, &globs, &mut all_files);
+            }
+        }
     }
 
     if list_files_only {
@@ -132,32 +135,27 @@ pub fn run(args: &[String], stdin: &[u8], state: &ExecState) -> CmdOutput {
     let re = re.as_ref().unwrap();
     let mut out = String::new();
     let mut matched_any = false;
+    // Reuse a single buffer across all files to avoid repeated heap allocations
+    let mut buf = Vec::with_capacity(64 * 1024);
 
     for (abs, disp) in &all_files {
-        let Ok(bytes) = vfs::read_file(abs) else {
-            continue;
-        };
-        // Skip binary files (contains NUL in first 8KB)
-        if bytes.iter().take(8192).any(|&b| b == 0) {
+        if vfs::read_file_into(abs, &mut buf).is_err() {
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let mut cnt = 0usize;
-        for (idx, line) in text.lines().enumerate() {
-            if re.is_match(line) {
-                matched_any = true;
-                cnt += 1;
-                if files_with_matches {
-                    out.push_str(disp);
-                    out.push('\n');
-                    break;
-                } else if !count_only {
-                    out.push_str(&format!("{disp}:{}:{line}\n", idx + 1));
-                }
-            }
+        // Fast skip binary files (check NUL byte in first 8KB)
+        let check_len = buf.len().min(8192);
+        if buf[..check_len].contains(&0) {
+            continue;
         }
-        if count_only && cnt > 0 {
-            out.push_str(&format!("{disp}:{cnt}\n"));
+        if search_buffer(
+            re,
+            &buf,
+            Some(disp.as_str()),
+            files_with_matches,
+            count_only,
+            &mut out,
+        ) {
+            matched_any = true;
         }
     }
 
@@ -166,6 +164,89 @@ pub fn run(args: &[String], stdin: &[u8], state: &ExecState) -> CmdOutput {
         stderr: Vec::new(),
         exit_code: if matched_any { 0 } else { 1 },
     }
+}
+
+/// Whole-buffer SIMD-accelerated search (same strategy as native ripgrep's grep-searcher).
+/// Only computes line numbers and slices lines when a match actually occurs.
+fn search_buffer(
+    re: &regex::bytes::Regex,
+    bytes: &[u8],
+    label: Option<&str>,
+    files_with_matches: bool,
+    count_only: bool,
+    out: &mut String,
+) -> bool {
+    if files_with_matches {
+        if re.is_match(bytes) {
+            if let Some(l) = label {
+                out.push_str(l);
+                out.push('\n');
+            }
+            return true;
+        }
+        return false;
+    }
+
+    let mut matched = false;
+    let mut match_count = 0usize;
+    let mut last_line_end = 0usize;
+    let mut last_line_num = 1usize;
+    let mut search_pos = 0usize;
+
+    while let Some(m) = re.find_at(bytes, search_pos) {
+        matched = true;
+        let match_start = m.start();
+
+        // Find start and end of the containing line
+        let line_start = bytes[..match_start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let line_end = bytes[m.end()..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| m.end() + p)
+            .unwrap_or(bytes.len());
+
+        // Count newlines incrementally from last_line_end to line_start
+        if line_start > last_line_end {
+            last_line_num += bytes[last_line_end..line_start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+        }
+        match_count += 1;
+
+        if !count_only {
+            let line_slice = &bytes[line_start..line_end];
+            let line_trimmed = line_slice.strip_suffix(b"\r").unwrap_or(line_slice);
+            if let Some(l) = label {
+                out.push_str(l);
+                out.push(':');
+            }
+            out.push_str(&last_line_num.to_string());
+            out.push(':');
+            out.push_str(&String::from_utf8_lossy(line_trimmed));
+            out.push('\n');
+        }
+
+        last_line_end = line_start;
+        if line_end >= bytes.len() {
+            break;
+        }
+        search_pos = line_end + 1;
+    }
+
+    if count_only && match_count > 0 {
+        if let Some(l) = label {
+            out.push_str(&format!("{l}:{match_count}\n"));
+        } else {
+            out.push_str(&format!("{match_count}\n"));
+        }
+    }
+
+    matched
 }
 
 fn match_globs(name: &str, globs: &[String]) -> bool {
@@ -206,21 +287,13 @@ fn simple_glob(pat: &str, text: &str) -> bool {
     regex::Regex::new(&re).map(|r| r.is_match(text)).unwrap_or(false)
 }
 
-fn collect_files(
+fn collect_dir(
     abs: &str,
     disp: &str,
     hidden: bool,
     globs: &[String],
     out: &mut Vec<(String, String)>,
 ) {
-    let Ok(st) = vfs::stat(abs) else { return };
-    if st.kind == "file" {
-        let base = abs.rsplit('/').next().unwrap_or("");
-        if match_globs(base, globs) {
-            out.push((abs.to_string(), disp.to_string()));
-        }
-        return;
-    }
     let Ok(mut entries) = vfs::list_dir(abs) else {
         return;
     };
@@ -245,7 +318,7 @@ fn collect_files(
             format!("{disp}/{}", e.name)
         };
         if e.kind == "dir" {
-            collect_files(&child_abs, &child_disp, hidden, globs, out);
+            collect_dir(&child_abs, &child_disp, hidden, globs, out);
         } else if match_globs(&e.name, globs) {
             out.push((child_abs, child_disp));
         }

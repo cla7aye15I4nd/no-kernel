@@ -107,29 +107,39 @@ pub fn normalize_path(cwd: &str, input: &str) -> String {
     }
 }
 
-pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+pub fn read_file_into(path: &str, out: &mut Vec<u8>) -> Result<(), String> {
+    out.clear();
     let mut offset: i64 = 0;
-    let mut chunk = vec![0u8; 64 * 1024];
+    const CHUNK_SIZE: usize = 512 * 1024;
     loop {
+        let old_len = out.len();
+        out.resize(old_len + CHUNK_SIZE, 0);
         let n = unsafe {
             host_vfs_read(
                 path.as_ptr() as i32,
                 path.len() as i32,
                 offset,
-                chunk.as_mut_ptr() as i32,
-                chunk.len() as i32,
+                out.as_mut_ptr().add(old_len) as i32,
+                CHUNK_SIZE as i32,
             )
         };
         if n < 0 {
+            out.truncate(old_len);
             return Err(format!("{path}: {}", err_code_to_msg(n)));
         }
-        if n == 0 {
+        let read_n = n as usize;
+        out.truncate(old_len + read_n);
+        if read_n < CHUNK_SIZE {
             break;
         }
-        out.extend_from_slice(&chunk[..n as usize]);
         offset += n;
     }
+    Ok(())
+}
+
+pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    read_file_into(path, &mut out)?;
     Ok(out)
 }
 
