@@ -72,4 +72,18 @@ cargo build -p no-kernel-host --release
 cd packages/no-kernel
 npm install
 npm test
+
+# 4. Run examples & performance benchmarks (from repo root)
+cd ../..
+node --experimental-strip-types examples/basic-repo.ts
+node --experimental-strip-types examples/cow-overlay.ts
+node --experimental-strip-types examples/locked-down-tools.ts
+node --experimental-strip-types examples/benchmark.ts
 ```
+
+## Examples
+
+- `examples/basic-repo.ts` — Read-only `/repo` + in-memory `/tmp`, in-Wasm `rg | sort | head`, read-only `git log`, embedded JS + `jq`.
+- `examples/cow-overlay.ts` — Copy-on-Write overlay editing `/repo` in memory, inspecting `git status` and `sandbox.diff()` while host disk stays untouched.
+- `examples/locked-down-tools.ts` — Fine-grained tool allowlisting (disabling `git`, `js`, `jq`, and write coreutils).
+- `examples/benchmark.ts` — Latency benchmarks & regression assertions for cold-start, in-Wasm pipes, read-only `git`, and embedded JS.

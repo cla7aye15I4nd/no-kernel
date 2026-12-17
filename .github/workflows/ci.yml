@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test-bench:
+    name: Build, Test & Benchmark
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: packages/no-kernel/package-lock.json
+
+      - name: Build Wasm guest (wasm32-wasip1)
+        run: cargo build -p no-kernel-guest --target wasm32-wasip1 --release
+
+      - name: Build host runtime
+        run: cargo build -p no-kernel-host --release
+
+      - name: Install & test TypeScript SDK
+        working-directory: packages/no-kernel
+        run: |
+          npm ci
+          npm test
+
+      - name: Run examples
+        run: |
+          node --experimental-strip-types examples/basic-repo.ts
+          node --experimental-strip-types examples/cow-overlay.ts
+          node --experimental-strip-types examples/locked-down-tools.ts
+
+      - name: Run performance benchmarks
+        run: node --experimental-strip-types examples/benchmark.ts

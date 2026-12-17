@@ -659,7 +659,7 @@ fn collect_worktree_files(root: &str, prefix: &str, out: &mut BTreeSet<String>) 
         return;
     };
     for e in entries {
-        if e.name == ".git" {
+        if e.kind == "dir" && matches!(e.name.as_str(), ".git" | "target" | "node_modules" | "dist") {
             continue;
         }
         let rel = if prefix.is_empty() {
