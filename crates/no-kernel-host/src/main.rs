@@ -262,7 +262,7 @@ fn handle_request(
             }
             let mut limits = s.limits.clone();
             if let Some(t) = p.timeout_ms {
-                limits.timeout_ms = t;
+                limits.timeout_ms = t.min(s.limits.timeout_ms);
             }
             let res = runtime.exec(
                 s.vfs.clone(),
