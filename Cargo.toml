@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/no-kernel-host",
+    "crates/no-kernel-guest",
+]
+default-members = [
+    "crates/no-kernel-host",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
