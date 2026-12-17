@@ -142,6 +142,24 @@ describe("no-kernel Sandbox", () => {
     }
   });
 
+  it("caps per-exec timeouts at the session limit", async () => {
+    const sb = await Sandbox.create({
+      mounts: { "/tmp": { type: "memory" } },
+      limits: { timeoutMs: 250 },
+    });
+
+    try {
+      const start = Date.now();
+      const res = await sb.exec('js -e "while(true) {}"', { timeoutMs: 10_000 });
+      const elapsed = Date.now() - start;
+      assert.equal(res.timedOut, true);
+      assert.equal(res.exitCode, 124);
+      assert.ok(elapsed < 3000, `expected session timeout, took ${elapsed}ms`);
+    } finally {
+      await sb.close();
+    }
+  });
+
   it("runs in-Wasm pipes with rg, jq, sort, head, and JS", async () => {
     const sb = await Sandbox.create({
       mounts: {
