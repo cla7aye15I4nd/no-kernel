@@ -743,48 +743,6 @@ fn collect_worktree_files(root: &str, prefix: &str, out: &mut BTreeMap<String, u
     }
 }
 
-/// Fast-path: parse `.git/index` (v2/v3) to get cached (path -> (oid_hex, file_size)).
-/// Allows `git status` to avoid decompressing unchanged blobs when file size & OID match HEAD.
-fn parse_git_index(git_dir: &str) -> HashMap<String, (String, u32)> {
-    let mut map = HashMap::new();
-    let Ok(data) = vfs::read_file(&format!("{git_dir}/index")) else {
-        return map;
-    };
-    if data.len() < 12 || &data[0..4] != b"DIRC" {
-        return map;
-    }
-    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-    if version != 2 && version != 3 {
-        return map;
-    }
-    let count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
-    let mut pos = 12usize;
-    for _ in 0..count {
-        let entry_start = pos;
-        if pos + 62 > data.len() {
-            break;
-        }
-        let file_size = u32::from_be_bytes([data[pos + 36], data[pos + 37], data[pos + 38], data[pos + 39]]);
-        let oid = bytes20_to_hex(&data[pos + 40..pos + 60]);
-        let flags = u16::from_be_bytes([data[pos + 60], data[pos + 61]]);
-        pos += 62;
-        if version == 3 && (flags & 0x4000) != 0 {
-            pos += 2;
-        }
-        let Some(nul) = data[pos..].iter().position(|&b| b == 0) else {
-            break;
-        };
-        let path = String::from_utf8_lossy(&data[pos..pos + nul]).into_owned();
-        pos += nul + 1;
-        // Entries are padded to 8-byte boundary relative to entry_start
-        let entry_len = pos - entry_start;
-        let pad = (8 - (entry_len % 8)) % 8;
-        pos += pad;
-        map.insert(path, (oid, file_size));
-    }
-    map
-}
-
 fn cmd_status(repo_root: &str, store: &mut GitStore) -> CmdOutput {
     let (branch, head_oid) = match store.read_head() {
         Ok(h) => h,
@@ -800,30 +758,16 @@ fn cmd_status(repo_root: &str, store: &mut GitStore) -> CmdOutput {
     let mut work_files = BTreeMap::new();
     collect_worktree_files(repo_root, "", &mut work_files);
 
-    // Check if mount is read-only; if read-only and `.git/index` matches HEAD + size, skip decompressing blobs
-    let repo_ro = vfs::stat(repo_root).map(|s| s.readonly).unwrap_or(false);
-    let index_cache = if repo_ro {
-        parse_git_index(&store.git_dir)
-    } else {
-        HashMap::new()
-    };
-
     let mut modified = Vec::new();
     let mut deleted = Vec::new();
     let mut untracked = Vec::new();
     let mut file_buf = Vec::with_capacity(64 * 1024);
 
+    // Index metadata cannot prove worktree contents match HEAD, even on read-only mounts.
     for (rel, oid) in &head_files {
-        let Some(&work_size) = work_files.get(rel) else {
+        if !work_files.contains_key(rel) {
             deleted.push(rel.clone());
             continue;
-        };
-        if repo_ro {
-            if let Some((idx_oid, idx_size)) = index_cache.get(rel) {
-                if idx_oid == oid && (*idx_size as u64) == work_size {
-                    continue;
-                }
-            }
         }
         let full = vfs::normalize_path(repo_root, rel);
         if vfs::read_file_into(&full, &mut file_buf).is_ok() {

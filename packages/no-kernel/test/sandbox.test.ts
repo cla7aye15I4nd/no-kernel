@@ -204,6 +204,32 @@ describe("no-kernel Sandbox", () => {
     }
   });
 
+  it("detects same-size tracked changes on a read-only mount", async () => {
+    const readme = join(hostRepoDir, "README.md");
+    const original = readFileSync(readme, "utf8");
+    const changed = original.replace("ship v2", "ship v3");
+    assert.notEqual(changed, original);
+    assert.equal(changed.length, original.length);
+    writeFileSync(readme, changed);
+
+    try {
+      const sb = await Sandbox.create({
+        mounts: { "/repo": { type: "host-ro", path: hostRepoDir } },
+        cwd: "/repo",
+      });
+      try {
+        const status = await sb.exec("git status");
+        assert.equal(status.exitCode, 0);
+        assert.match(status.stdout, /modified:\s+README\.md/);
+        assert.doesNotMatch(status.stdout, /working tree clean/);
+      } finally {
+        await sb.close();
+      }
+    } finally {
+      writeFileSync(readme, original);
+    }
+  });
+
   it("supports Copy-on-Write overlay without touching host disk", async () => {
     const sb = await Sandbox.create({
       mounts: {
