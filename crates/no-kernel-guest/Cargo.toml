@@ -4,12 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["js"]
-js = ["dep:boa_engine"]
+default = ["quickjs"]
+quickjs = ["dep:rquickjs"]
+boa = ["dep:boa_engine"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 flate2 = "1"
+rquickjs = { version = "0.9", features = ["classes", "array-buffer"], optional = true }
 boa_engine = { version = "0.20", optional = true }

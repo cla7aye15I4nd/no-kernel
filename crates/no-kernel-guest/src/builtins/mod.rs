@@ -1,6 +1,6 @@
 pub mod coreutils;
 pub mod git;
-#[cfg(feature = "js")]
+#[cfg(any(feature = "quickjs", feature = "boa"))]
 pub mod js;
 pub mod jq;
 pub mod rg;
@@ -110,11 +110,11 @@ pub fn dispatch(
         "jq" => jq::run(args, stdin, state),
         "git" => git::run(args, stdin, state),
         "js" | "node" => {
-            #[cfg(feature = "js")]
+            #[cfg(any(feature = "quickjs", feature = "boa"))]
             {
                 js::run(args, stdin, state)
             }
-            #[cfg(not(feature = "js"))]
+            #[cfg(not(any(feature = "quickjs", feature = "boa")))]
             {
                 let _ = (args, stdin);
                 CmdOutput::err(127, format!("{cmd}: js feature not compiled in"))
