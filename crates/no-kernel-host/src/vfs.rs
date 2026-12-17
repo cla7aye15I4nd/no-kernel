@@ -336,6 +336,11 @@ impl DiskRoMount {
         if rel.contains('\0') {
             return Err(EINVAL);
         }
+        // Windows interprets backslashes as separators and drive prefixes as new roots.
+        #[cfg(windows)]
+        if rel.contains('\\') || rel.contains(':') {
+            return Err(EACCES);
+        }
         let mut cur = self.root.clone();
         for seg in rel.split('/') {
             match seg {
@@ -431,6 +436,25 @@ impl DiskRoMount {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod disk_mount_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_windows_traversal_and_drive_prefixes() {
+        let mount = DiskRoMount {
+            root: PathBuf::from(r"C:\sandbox"),
+        };
+        for rel in [
+            r"..\..\Windows\win.ini",
+            r"C:/Windows/win.ini",
+            r"C:Windows/win.ini",
+        ] {
+            assert_eq!(mount.resolve_safe(rel), Err(EACCES), "{rel}");
+        }
     }
 }
 
